@@ -98,15 +98,14 @@ Object.assign(I18N.zh,{ 'ui.skip':'跳过','ui.opening':'开场','op.signature':
   'load.tex':'正在准备材质','load.arch':'正在构建空间','load.furn':'正在布置家具','load.light':'正在调整灯光','load.shader':'正在准备渲染',
   'tour.foyer':'推门而入，吊灯与步入式衣帽间率先迎接您。','tour.living':'客厅拥有俯瞰首尔市中心的大型窗户和六人会客区。','tour.dining':'配有八人餐桌、窗棂主题墙与迷你吧的餐厅。',
   'tour.bedroom':'日落之后，客房切换为温暖的傍晚灯光模式。','tour.bath':'大理石浴室配有窗边浴缸、雨淋花洒与双洗手台。','tour.turndown':'开夜床服务 — 窗帘闭合、床品整理、拖鞋备好。','tour.end':'一览约{area}㎡的整套套房。' });
-let LANG = 'ko';
+let LANG = (()=>{ try{ const q=(/[?&]lang=([a-z]{2})/.exec(location.search)||[])[1]||localStorage.getItem('fave-lang'); if(I18N[q]) return q; }catch(e){} return 'ko'; })();
 const t = k => (I18N[LANG][k] ?? I18N.en[k] ?? k);
 const cfg = o => (typeof o==='object' ? (o[LANG]??o.en) : o);
-// loading progress (top-level await lets the intro paint between build stages)
-window.__stages=[]; const __t0=performance.now(); const tick = (pct,key) => { window.__stages.push([pct, Math.round(performance.now()-__t0)]); const b=document.getElementById('introBar'), l=document.getElementById('introLbl'); if(b) b.style.width=pct+'%'; if(l && key) l.textContent=t(key); return new Promise(r=>requestAnimationFrame(()=>setTimeout(r,0))); };
-document.getElementById('introHotel').textContent = cfg(CONFIG.hotel)+' · '+cfg(CONFIG.city);
-document.getElementById('introRoom').textContent = cfg(CONFIG.room);
-document.getElementById('introMeta').textContent = CONFIG.area+' ㎡ · '+(typeof CONFIG.bed==='object'? (CONFIG.bed[document.documentElement.lang]||CONFIG.bed.ko) : CONFIG.bed);
-await tick(4,'load.tex');
+// loading progress goes to the shared FAVE loading screen (fave-brand.js); top-level await lets it paint between build stages
+const BRAND=()=>window.__faveBrand;
+window.__stages=[]; const __t0=performance.now();
+const tick = (pct,label) => { window.__stages.push([pct, Math.round(performance.now()-__t0)]); try{ BRAND()?.stage(pct/100,label); }catch(e){} return new Promise(r=>requestAnimationFrame(()=>setTimeout(r,0))); };
+await tick(4,'textures');
 
 
 /* ================= renderer / scene ================= */
@@ -130,6 +129,9 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x151311);
 const pmrem = new THREE.PMREMGenerator(renderer);
+// every environment map uses one size: the size is baked into the shader, so a 256 px studio env + 128 px room captures compiled every material twice
+const ENV_SIZE = TIER.low?64:128;
+{ const ss=pmrem._setSize.bind(pmrem); pmrem._setSize=()=>ss(ENV_SIZE); }
 const roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 scene.environment = roomEnv;
 scene.environmentIntensity = 0.35;
@@ -161,8 +163,18 @@ function normalFrom(src, strength=2){
   g.putImageData(out,0,0); return toTex(c,[1,1],false);
 }
 
-// --- true herringbone oak (periodic) ---
-(function(){
+// --- scanned textures: start downloading right away, applied before the first shader compile ---
+const PBR_P=(()=>{ const TL=new THREE.TextureLoader(), an=renderer.capabilities.getMaxAnisotropy();
+  const lw=(f,srgb)=>TL.loadAsync('tex/'+f+'.webp').then(t=>{ t.wrapS=t.wrapT=THREE.RepeatWrapping; t.colorSpace=srgb?THREE.SRGBColorSpace:THREE.NoColorSpace; t.anisotropy=an; return t; });
+  const big = !TIER.low && !TIER.mid && Math.max(screen.width,screen.height)*devicePixelRatio>=2400 && (navigator.deviceMemory||8)>=8, k = big ? '' : '_1k';
+  return Promise.all([lw('floor_diff'+k,1),lw('floor_nor'+k),lw('floor_rough'+k),lw('walnut_veneer_albedo',1),lw('walnut_veneer_normal'),lw('walnut_veneer_roughness'),lw('rough_linen_normal')]); })();
+const AO_P=new THREE.TextureLoader().loadAsync('lm/floor_ao.webp');
+PBR_P.catch(()=>{}); AO_P.catch(()=>{});
+const px1=(r,g,b,srgb)=>{ const t=new THREE.DataTexture(new Uint8Array([r,g,b,255]),1,1); t.wrapS=t.wrapT=THREE.RepeatWrapping; if(srgb) t.colorSpace=THREE.SRGBColorSpace; t.needsUpdate=true; return t; };
+TEX.floor=px1(96,60,37,true); TEX.floorN=px1(128,128,255); TEX.floorR=px1(125,125,125);
+
+// --- true herringbone oak (periodic): only painted if the scans cannot be loaded ---
+function paintFloor(){
   const S=1024, W=S/16/Math.SQRT2; // plank width in px; L = 4W
   const [c,g]=cvs(S,S), [hc,hg]=cvs(S,S), [rc,rg]=cvs(S,S);
   g.fillStyle='#2a1a10'; g.fillRect(0,0,S,S); hg.fillStyle='#000'; hg.fillRect(0,0,S,S); rg.fillStyle='#777'; rg.fillRect(0,0,S,S);
@@ -194,8 +206,10 @@ function normalFrom(src, strength=2){
     rg.fillStyle=`rgb(${100+v*50|0},${100+v*50|0},${100+v*50|0})`; rg.fillRect(x+1,y+1,w-2,h-2);
   }
   for(const ctx of [g,hg,rg]) ctx.restore();
-  TEX.floor = toTex(c); TEX.floorN = normalFrom(hc,1.4); TEX.floorR = toTex(rc,[1,1],false);
-})();
+  return [toTex(c), normalFrom(hc,1.4), toTex(rc,[1,1],false)];
+}
+// blur a finished layer once (was: ctx.filter on every single stroke, i.e. 1,500+ full-canvas blurs while loading)
+function blurOnce(c,g,px){ const [t,tg]=cvs(c.width,c.height); tg.drawImage(c,0,0); g.filter=`blur(${px}px)`; g.drawImage(t,0,0); g.filter='none'; t.width=t.height=0; }
 
 // --- fabric weave (colour multiplier + normal) ---
 function weave(S=256, tight=4, slub=.2){
@@ -223,10 +237,9 @@ const wv = weave(); TEX.fabric = toTex(wv,[4,4]); TEX.fabricN = normalFrom(wv,1.
 function marble(base='#efeae2', vein='rgba(90,85,80,', S=1024){
   const [c,g]=cvs(S,S); g.fillStyle=base; g.fillRect(0,0,S,S);
   for(let i=0;i<70;i++){ g.fillStyle=`rgba(200,192,182,${rnd()*.12})`; g.beginPath(); g.arc(rnd()*S,rnd()*S,40+rnd()*200,0,7); g.fill(); }
-  g.filter='blur(1px)';
   for(let i=0;i<22;i++){ g.strokeStyle=vein+(0.12+rnd()*.38)+')'; g.lineWidth=.5+rnd()*2.4; g.beginPath(); let x=rnd()*S, y=0; g.moveTo(x,y);
     for(let s=0;s<16;s++){ x+= (rnd()-.42)*100; y+= S/16; g.lineTo(x,y);} g.stroke(); }
-  g.filter='none'; return toTex(c);
+  blurOnce(c,g,1); return toTex(c);
 }
 function grouted(base,vein,grid,grout='rgba(160,150,140,.55)'){ const t=marble(base,vein); const c=t.image, g=c.getContext('2d'); g.strokeStyle=grout; g.lineWidth=3; const S=c.width; for(let i=0;i<=grid;i++){ const v=i*S/grid; g.beginPath(); g.moveTo(v,0); g.lineTo(v,S); g.stroke(); g.beginPath(); g.moveTo(0,v); g.lineTo(S,v); g.stroke(); } t.needsUpdate=true; return t; }
 TEX.slab = grouted('#ece6dd','rgba(140,128,115,',1,'rgba(150,140,128,.5)');
@@ -236,9 +249,8 @@ TEX.marble = marble(); TEX.marbleGreen = marble('#5a6a65','rgba(225,232,228,'); 
 // --- rugs ---
 function rugCloud(base,[r,gg,b],S=1024){
   const [c,g]=cvs(S,S); g.fillStyle=base; g.fillRect(0,0,S,S);
-  g.filter='blur(6px)';
   for(let i=0;i<700;i++){ g.fillStyle=`rgba(${r},${gg},${b},${rnd()*.07})`; g.beginPath(); g.ellipse(rnd()*S,rnd()*S,30+rnd()*140,8+rnd()*40,rnd()*3,0,7); g.fill(); }
-  g.filter='none';
+  blurOnce(c,g,6);
   for(let i=0;i<9000;i++){ g.fillStyle=`rgba(255,255,255,${rnd()*.06})`; g.fillRect(rnd()*S,rnd()*S,2,1); }
   g.strokeStyle='rgba(0,0,0,.14)'; g.lineWidth=10; g.strokeRect(5,5,S-10,S-10);
   return c;
@@ -275,11 +287,11 @@ function art(kind){
 // --- contact shadow blob ---
 (function(){ const [c,g]=cvs(128,128); const gr=g.createRadialGradient(64,64,4,64,64,64); gr.addColorStop(0,'rgba(0,0,0,.5)'); gr.addColorStop(.6,'rgba(0,0,0,.2)'); gr.addColorStop(1,'rgba(0,0,0,0)'); g.fillStyle=gr; g.fillRect(0,0,128,128); TEX.blob=new THREE.CanvasTexture(c); })();
 
-await tick(14,'load.tex');
+await tick(13,'textures');
 /* ================= layered parallax city view ================= */
 const EYE=1.6, VX=0.5;
 // a layer is a plane at distance D (z=-D). Draw in angle space so layers line up.
-const NIGHT_JOBS=[];
+const NIGHT_JOBS=[], DAY_P=[];
 // night skyline is painted lazily (after the intro, or the first time an evening scene is chosen)
 function paintNight(all){ while(NIGHT_JOBS.length){ const m=NIGHT_JOBS.shift(); m.userData.paint(); if(!all) return NIGHT_JOBS.length>0; } return false; }
 function viewLayer(D, azMax, elMin, elMax, pxW, draw, night, name){
@@ -294,11 +306,11 @@ function viewLayer(D, azMax, elMin, elMax, pxW, draw, night, name){
   draw(g,{X,Y,XW,YW,PPM,W:pxW,H:pxH,D,night}); if(window.__bakeViews) (window.__viewC=window.__viewC||{})[name]=c;
   const t=toTex(c); t.wrapS=t.wrapT=THREE.ClampToEdgeWrapping; t.anisotropy=4; t.generateMipmaps=true; mat.map=t; mat.visible=true; mat.needsUpdate=true; };
   // the skyline is pre-rendered to WebP (src/texgen/bake_views.py); painting it live cost seconds of CPU at load. Paint only as a fallback.
-  const load=()=>{ if(window.__bakeViews){ paint(); return; } new THREE.TextureLoader().load('view/'+name+'.webp', t=>{ t.colorSpace=THREE.SRGBColorSpace; t.wrapS=t.wrapT=THREE.ClampToEdgeWrapping; t.anisotropy=4; mat.map=t; mat.visible=true; mat.needsUpdate=true; try{ needsRender=Math.max(needsRender,2); envDirty=true; }catch(e){} }, undefined, ()=>paint()); };
+  const load=(done)=>{ if(window.__bakeViews){ paint(); done&&done(); return; } new THREE.TextureLoader().load('view/'+name+'.webp', t=>{ t.colorSpace=THREE.SRGBColorSpace; t.wrapS=t.wrapT=THREE.ClampToEdgeWrapping; t.anisotropy=4; mat.map=t; mat.visible=true; mat.needsUpdate=true; try{ needsRender=Math.max(needsRender,2); envDirty=true; }catch(e){} done&&done(); }, undefined, ()=>{ paint(); done&&done(); }); };
   mat.visible=false;
   const m=new THREE.Mesh(new THREE.PlaneGeometry(x1-x0,y1-y0), mat);
   m.position.set((x0+x1)/2,(y0+y1)/2,-D); m.userData.noShadow=true; m.userData.view=true;
-  if(night){ m.userData.paint=load; NIGHT_JOBS.push(m); } else load();
+  if(night){ m.userData.paint=load; NIGHT_JOBS.push(m); } else DAY_P.push(new Promise(r=>load(r)));
   return m;
 }
 const rad = d => d*Math.PI/180;
@@ -393,7 +405,7 @@ for(const night of [false,true]){
     const m2=new THREE.Mesh(m.geometry,m.material); m2.position.set(2*VX-m.position.x+3, m.position.y, -m.position.z); m2.rotation.y=Math.PI; m2.renderOrder=m.renderOrder; m2.userData=m.userData; scene.add(m2); VIEW[night?'night':'day'].push(m2); });
 }
 
-await tick(22,'load.tex');
+await tick(20,'textures');
 /* ================= materials ================= */
 const fab = (color, rough=.88, tint=TEX.fabric) => new THREE.MeshStandardMaterial({ color, roughness:rough, map:tint, normalMap:TEX.fabricN, normalScale:new THREE.Vector2(.5,.5) });
 const M = {
@@ -494,7 +506,7 @@ function lathe(pts,mat,x,y,z,parent=root,seg=28){ const m=new THREE.Mesh(new THR
 const nailGeo=new THREE.SphereGeometry(.007,6,4);
 function nails(points,parent){ const im=new THREE.InstancedMesh(nailGeo,M.brass,points.length); const o=new THREE.Object3D(); points.forEach((p,i)=>{ o.position.copy(p); o.updateMatrix(); im.setMatrixAt(i,o.matrix); }); im.userData.noShadow=true; parent.add(im); return im; }
 
-await tick(32,'load.arch');
+await tick(29,'scene');
 /* ================= architecture ================= */
 const walls = new THREE.Group(); root.add(walls);
 const ceilings = new THREE.Group(); root.add(ceilings);
@@ -644,7 +656,7 @@ const corridor=new THREE.Group(); corridor.visible=false; root.add(corridor);
     const pool=new THREE.Mesh(new THREE.CircleGeometry(.9,32),new THREE.MeshBasicMaterial({ color:0xffd9a0, transparent:true, opacity:.10, depthWrite:false })); pool.rotation.x=-Math.PI/2; pool.position.set(x,.004,(z0+z1)/2); corridor.add(pool); }
   for(const x of [-3.4,-.8]){ const sc=box(.12,.32,.06,new THREE.MeshBasicMaterial({color:0xffe6bf}),x,1.75,z0+.05,corridor); }
   // suite plate
-  { const [c,g]=cvs(512,160); g.fillStyle='#b8955a'; g.fillRect(0,0,512,160); g.fillStyle='#2b2118'; g.textAlign='center'; g.font='600 40px times-new-roman, "Times New Roman", serif'; g.fillText('PRESIDENTIAL SUITE',256,72); g.font='26px "Pretendard Variable", sans-serif'; g.fillText('EXECUTIVE TOWER',256,118);
+  { const [c,g]=cvs(512,160); g.fillStyle='#b8955a'; g.fillRect(0,0,512,160); g.fillStyle='#2b2118'; g.textAlign='center'; g.font='600 40px times-new-roman, "Times New Roman", serif'; g.fillText('PRESIDENTIAL SUITE',256,72); g.font='26px "Suite Sans", "Pretendard Variable", sans-serif'; g.fillText('EXECUTIVE TOWER',256,118);
     const pl=new THREE.Mesh(new THREE.PlaneGeometry(.42,.13),new THREE.MeshStandardMaterial({ map:toTex(c), metalness:.6, roughness:.35, emissive:0x3a2a14, emissiveIntensity:.4 })); pl.position.set(-1.25,1.52,z0+.03); corridor.add(pl); }
   corridor.traverse(o=>{ if(o.isMesh){ o.userData.noBake=true; o.userData.noAO=true; o.castShadow=false; } });
 }
@@ -791,7 +803,7 @@ function books(x,y,z,len,ry,parent=root,hMin=.18,hMax=.27,lean=0){
 function bookStack(x,y,z,n,ry=0,parent=root){ const g=grp(x,y,z,ry,parent); let yy=0; const pal=[0xe9e2d4,0x2b2b2b,0x6e5a40,0xc9b48a,0x3c4a5c];
   for(let i=0;i<n;i++){ const h=.03+rnd()*.025, w=.26-i*.02+rnd()*.03, d=.2-i*.012; const b=box(w,h,d,new THREE.MeshStandardMaterial({color:pal[i%pal.length],roughness:.7}),0,yy+h/2,0,g); b.rotation.y=(rnd()-.5)*.18; yy+=h; } return g; }
 
-await tick(46,'load.furn');
+await tick(41,'models');
 /* ================= LIVING ROOM ================= */
 rug(0.2,0.1,4.8,3.8,TEX.rugLiving,TEX.rugLivingN);
 sofa(2.7,.98,M.cream,0.2,1.95,0,[M.mustard,M.pat,M.lilac,M.pat,M.mustard]);
@@ -855,7 +867,7 @@ floorLamp(-1.25,-2.4,1.5);
   const L=new THREE.PointLight(0xffc98a,0,7,2); L.position.set(0.2,2.25,0.35); root.add(L); lampLights.push(L);
 })();
 
-await tick(54,'load.furn');
+await tick(49,'models');
 /* ================= DINING ================= */
 rug(-6.5,0.2,4.2,3.0,TEX.rugDining,TEX.rugLivingN);
 (function(){ // lattice feature wall
@@ -957,7 +969,7 @@ diningChair(-6.5-1.78,.2,Math.PI/2); diningChair(-6.5+1.78,.2,-Math.PI/2);
 
 frameArt('x',Z1,-7.6,1.65,.9,.7,'garden',-1);
 
-await tick(61,'load.furn');
+await tick(55,'models');
 /* ================= BEDROOM ================= */
 rug(7.2,0.1,4.4,3.8,TEX.rugBed);
 (function(){ // taupe panelled headboard wall
@@ -1085,7 +1097,7 @@ frameArt('x',Z1,8.95,1.6,1.0,.72,'ink',-1);
   blob(4.55,1.7,.5,.5,.6);
 })();
 
-await tick(68,'load.furn');
+await tick(61,'models');
 /* ================= FOYER & WALK-IN CLOSET ================= */
 (function(){
   const x0=FX0+T/2-.08+.08, d=.6, z0=3.3, z1=5.55, h=2.55, cx=x0+d/2, zm=(z0+z1)/2;
@@ -1152,7 +1164,7 @@ frameArt('x',Z1,-1.55,1.62,.75,.95,'gold',1);
   const th=grp(FX1-T/2-.01+.0,1.4,3.5,-Math.PI/2); box(.09,.09,.012,M.panelGlass,0,0,0,th); box(.04,.015,.002,new THREE.MeshBasicMaterial({color:0x9bd3ff}),0,.01,.007,th);
 })();
 
-await tick(73,'load.furn');
+await tick(66,'models');
 /* ================= BATHROOM ================= */
 // vanity (west wall)
 (function(){ const wx=BX0+T/2;
@@ -1266,7 +1278,7 @@ const welcome=new THREE.Group(); root.add(welcome);
 })();
 // welcome card text (from CONFIG)
 function cardTex(lines){ const [c,g]=cvs(512,320); g.fillStyle='#f7f3ea'; g.fillRect(0,0,512,320); g.strokeStyle='#b8995c'; g.lineWidth=4; g.strokeRect(14,14,484,292);
-  g.fillStyle='#3a3226'; g.textAlign='center'; g.font='44px times-new-roman, "Times New Roman", "Pretendard Variable", serif'; g.fillText(lines[0],256,140); g.font='26px "Pretendard Variable", "Apple SD Gothic Neo", sans-serif'; g.fillStyle='#7a6a50'; g.fillText(lines[1],256,200); g.font='22px anth, "Cormorant Garamond", "Pretendard Variable", serif'; g.fillText(lines[2]||'',256,245); return toTex(c); }
+  g.fillStyle='#3a3226'; g.textAlign='center'; g.font='44px times-new-roman, "Times New Roman", "Suite Sans", "Pretendard Variable", serif'; g.fillText(lines[0],256,140); g.font='26px "Suite Sans", "Pretendard Variable", "Apple SD Gothic Neo", sans-serif'; g.fillStyle='#7a6a50'; g.fillText(lines[1],256,200); g.font='22px anth, "Cormorant Garamond", "Pretendard Variable", serif'; g.fillText(lines[2]||'',256,245); return toTex(c); }
 const welcomeCardMat = new THREE.MeshStandardMaterial({roughness:.6}); const CARD={};
 (function(){
   // fruit platter + card on the coffee table
@@ -1287,7 +1299,7 @@ const touchPanel=(function(){ const g=grp(9.68,.6,1.22,-Math.PI/2); const b=rbox
   const sc=new THREE.Mesh(new THREE.PlaneGeometry(.14,.088),new THREE.MeshBasicMaterial({map:toTex(c)})); sc.position.set(0,.055,.017); sc.rotation.x=-.45; g.add(sc); return g; })();
 
 /* ================= lights ================= */
-await tick(78,'load.light');
+await tick(70,'scene');
 const hemi = new THREE.HemisphereLight(0xf1f4ff, 0x6b5240, 1.0); scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xfff3e2, 3.0);
 sun.position.set(-3, 9, -14); sun.target.position.set(0.5,0,1.5);
@@ -1343,12 +1355,13 @@ root.traverse(o=>{ if(o.isMesh){ o.castShadow = !o.userData.noShadow && !o.userD
 ceilings.traverse(o=>{ if(o.isMesh) o.castShadow=true; });
 
 /* ---- merge static meshes per material (thousands of boxes -> a few hundred draw calls) ---- */
-await tick(86,'load.shader');
+await tick(77,'shaders');
 function mergeInto(container, meshes){
   const buckets=new Map(); const out=[];
   for(const o of meshes){
     const key=o.material.uuid+'|'+(o.castShadow?1:0)+(o.receiveShadow?1:0);
-    let g=o.geometry.index? o.geometry.toNonIndexed() : o.geometry.clone();
+    let g=o.geometry.clone();   // keep the index: shared vertices are stored and shaded once
+    if(!g.index){ const n=g.attributes.position.count, ix=new Uint32Array(n); for(let i=0;i<n;i++) ix[i]=i; g.setIndex(new THREE.BufferAttribute(ix,1)); }
     for(const k of Object.keys(g.attributes)) if(!['position','normal','uv'].includes(k)) g.deleteAttribute(k);
     if(!g.attributes.uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count*2),2));
     if(!g.attributes.normal) g.computeVertexNormals();
@@ -1386,7 +1399,7 @@ if(!window.__noMerge){
 
 /* ================= reflections: capture the real rooms ================= */
 const capPos = { living:new THREE.Vector3(0.2,1.4,0.3), bed:new THREE.Vector3(7.2,1.3,0), bath:new THREE.Vector3(6.6,1.4,5.0) };
-const capRT = new THREE.WebGLCubeRenderTarget(TIER.low?64:128,{type:THREE.HalfFloatType});
+const capRT = new THREE.WebGLCubeRenderTarget(ENV_SIZE,{type:THREE.HalfFloatType});
 const cubeCam = new THREE.CubeCamera(.05,100,capRT);
 let envs={};
 let capQ=null;
@@ -1411,13 +1424,26 @@ let HQ = !TIER.low;   // low tier: no realtime AO / bloom (baked floor AO still 
 const composer = new EffectComposer(renderer);
 composer.setPixelRatio(PR); composer.setSize(innerWidth,innerHeight);
 composer.addPass(new RenderPass(scene,camera));
+// the beauty pass keeps its depth: AO and depth of field read it instead of drawing the whole suite again
+for(const rt of [composer.renderTarget1,composer.renderTarget2]){ rt.depthTexture=new THREE.DepthTexture(rt.width,rt.height,THREE.UnsignedIntType); rt.depthTexture.format=THREE.DepthFormat; }
 const gtao = new GTAOPass(scene,camera,innerWidth,innerHeight);
 gtao.updateGtaoMaterial({ radius:.32, distanceExponent:1.6, thickness:1.2, scale:1.1, samples:8, distanceFallOff:1, screenSpaceRadius:false });
 gtao.updatePdMaterial({ lumaPhi:10, depthPhi:2, normalPhi:3, radius:6, rings:2, samples:10 });
 gtao.blendIntensity = .85;
 { const ss=gtao.setSize.bind(gtao); gtao.setSize=(w,h)=>ss(Math.max(1,w>>1),Math.max(1,h>>1)); }  // AO at half resolution
+gtao.setGBuffer(composer.renderTarget1.depthTexture, undefined);   // normals are rebuilt from depth
+gtao.gtaoMaterial.needsUpdate=gtao.pdMaterial.needsUpdate=true; gtao.needsSwap=false;
+gtao.render=function(r,_w,read){ const g=this.gtaoMaterial.uniforms, d=this.pdMaterial.uniforms, cam=this.camera;
+  g.tDepth.value=d.tDepth.value=read.depthTexture;
+  g.cameraNear.value=cam.near; g.cameraFar.value=cam.far; g.cameraProjectionMatrix.value.copy(cam.projectionMatrix); g.cameraProjectionMatrixInverse.value.copy(cam.projectionMatrixInverse); g.cameraWorldMatrix.value.copy(cam.matrixWorld);
+  this.renderPass(r,this.gtaoMaterial,this.gtaoRenderTarget,0xffffff,1);
+  d.cameraProjectionMatrixInverse.value.copy(cam.projectionMatrixInverse); this.renderPass(r,this.pdMaterial,this.pdRenderTarget,0xffffff,1);
+  this.blendMaterial.uniforms.intensity.value=this.blendIntensity; this.blendMaterial.uniforms.tDiffuse.value=this.pdRenderTarget.texture;
+  this.renderPass(r,this.blendMaterial,read); };   // multiply straight onto the beauty buffer (one full-screen copy less)
 composer.addPass(gtao);
 const bokeh = new BokehPass(scene,camera,{ focus:3, aperture:.0018, maxblur:.0042 }); bokeh.enabled=false; composer.addPass(bokeh);
+bokeh.materialBokeh.defines.DEPTH_PACKING=0; bokeh.materialBokeh.needsUpdate=true;
+bokeh.render=function(r,write,read){ const u=this.uniforms; u.tColor.value=read.texture; u.tDepth.value=read.depthTexture; u.nearClip.value=this.camera.near; u.farClip.value=this.camera.far; r.setRenderTarget(write); this.fsQuad.render(r); };
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth>>1,innerHeight>>1), .2, .38, 1.35);
 { const bs=bloom.setSize.bind(bloom); bloom.setSize=(w,h)=>bs(Math.max(1,w>>1),Math.max(1,h>>1)); }   // glow is soft anyway: half-res costs a quarter
 composer.addPass(bloom);
@@ -1458,8 +1484,11 @@ function applyScene(s){
   scene.environmentIntensity = L(.55,.3,e)*(.5+.5*Math.max(s.lamp,s.cove,1-e));
   bloom.strength = L(.14,.22,e); bloom.threshold = L(1.35,1.7,e); bloom.enabled = e>.25 && !TIER.low;
   turndown.visible = s.td>.5; welcome.visible = s.wel>.5;
-  renderer.shadowMap.needsUpdate=true; syncPool(true); needsRender=Math.max(needsRender,2);
+  // the sun shadow only changes with the curtains / set dressing, and not at all once the sun is down
+  const sk=[shut.toFixed(2),turndown.visible,welcome.visible].join(); if(sk!==shadowKey && sun.intensity>.01){ shadowKey=sk; renderer.shadowMap.needsUpdate=true; }
+  syncPool(true); needsRender=Math.max(needsRender,2);
 }
+let shadowKey='';
 applyScene(S);
 function setScene(k){ if(!SCENES[k]) return; if(k!==sceneKey && !touring) TRACK.pv('/scene/'+k); if(SCENES[k].tod>0) paintNight(true); sceneKey=k; Object.assign(ST,SCENES[k]); sceneMoving=true; document.querySelectorAll('#scenes button,#cardScenes button').forEach(b=>b.classList.toggle('on',b.dataset.s===k)); $('tod').textContent=t('scene.'+k); }
 
@@ -1570,7 +1599,6 @@ function renderText(){
     if(FC && !document.querySelector('link[data-lf="'+LANG+'"]')){ const l=document.createElement('link'); l.rel='stylesheet'; l.href=FC; l.dataset.lf=LANG; document.head.appendChild(l); } }
   document.querySelectorAll('[data-i]').forEach(el=>{ el.innerHTML=t(el.dataset.i); });
   $('hotel').textContent = cfg(CONFIG.hotel)+' · '+cfg(CONFIG.city); $('roomName').textContent = cfg(CONFIG.room);
-  if($('introHotel')){ $('introHotel').textContent=$('hotel').textContent; $('introRoom').textContent=cfg(CONFIG.room); }
   $('iArea').textContent = CONFIG.area+' ㎡'; $('iBed').textContent=cfg(CONFIG.bed); $('iGuests').textContent=CONFIG.guests; $('iFloor').textContent=CONFIG.floor; $('iView').textContent=t('ui.viewv');
   $('infoToggle').innerHTML = `<span class="rnm">${cfg(CONFIG.room)} · </span><b>${CONFIG.area}㎡</b>`;
   $('chips').innerHTML = t('ui.am').map(a=>`<span>${a}</span>`).join('');
@@ -1582,7 +1610,7 @@ function renderText(){
   buildPlan(); if(openHS) showCard(openHS); if(touring) showStep(tourI,false);
   lastZone=null; needsRender=Math.max(needsRender,2);
 }
-document.querySelectorAll('.lang button').forEach(b=>b.addEventListener('click',()=>{ LANG=b.dataset.l; renderText(); }));
+document.querySelectorAll('.lang button').forEach(b=>b.addEventListener('click',()=>{ LANG=b.dataset.l; try{ localStorage.setItem('fave-lang',LANG); }catch(e){} renderText(); }));
 document.querySelectorAll('#scenes button').forEach(b=>b.addEventListener('click',()=>{ pauseTour(); setScene(b.dataset.s); }));
 $('infoToggle').addEventListener('click',()=>{ $('info').classList.toggle('open'); closeCard(); });
 function toast(msg,ms=3200){ const el=$('toast'); el.textContent=msg; el.classList.add('show'); clearTimeout(toast.t); toast.t=setTimeout(()=>el.classList.remove('show'),ms); }
@@ -1723,7 +1751,6 @@ function frame(){
     renderer.info.autoReset=false; renderer.info.reset();
     composer.render(dt);
     const calls=renderer.info.render.calls, tris=renderer.info.render.triangles; renderer.info.autoReset=true;
-    if(renderer.shadowMap.needsUpdate && !sceneMoving) renderer.shadowMap.needsUpdate=false;
     rendered++; if(lastRenderT && now-lastRenderT<250) fpsS.push(now-lastRenderT); if(fpsS.length>60) fpsS.shift(); lastRenderT=now;
     // adaptive quality: if rendering is slow during the first camera moves, drop to standard
     if(moving && lastRenderT2 && now-lastRenderT2<200){ mvS.push(now-lastRenderT2); if(mvS.length>50){ const avg=mvS.reduce((a,b)=>a+b,0)/mvS.length; mvS.length=0;
@@ -1740,7 +1767,7 @@ function frame(){
 }
 
 /* ================= start ================= */
-window.__suite = { scene3:scene, camera, go, dbg:()=>({ bokeh:bokeh.enabled, ap:bokeh.uniforms.aperture.value, cine:CINE.on, dof:!!CINE.dof, intro:!!document.getElementById('intro'), gtao:gtao.enabled }), doors:()=>DOORLEAF.map(d=>+d.k.toFixed(2)), look:(p,t)=>flyTo(p,t,.01), pbr:()=>({floor:M.floor.map&&M.floor.map.isCompressedTexture||M.floor.map?.isTexture&&!M.floor.map.isCanvasTexture}), scene:(k)=>{ setScene(k); Object.assign(S,SCENES[k]); applyScene(S); sceneMoving=false; envDirty=true; }, hs:(id)=>{ showCard(id); }, renderer, setHQ, tour:()=>enter(true), enter:()=>enter(false), info:()=>({calls:renderer.info.render.calls}) };
+window.__suite = { scene3:scene, camera, go, dbg:()=>({ bokeh:bokeh.enabled, ap:bokeh.uniforms.aperture.value, cine:CINE.on, dof:!!CINE.dof, intro:!entered, gtao:gtao.enabled }), doors:()=>DOORLEAF.map(d=>+d.k.toFixed(2)), look:(p,t)=>flyTo(p,t,.01), pbr:()=>({floor:M.floor.map&&M.floor.map.isCompressedTexture||M.floor.map?.isTexture&&!M.floor.map.isCanvasTexture}), scene:(k)=>{ setScene(k); Object.assign(S,SCENES[k]); applyScene(S); sceneMoving=false; envDirty=true; }, hs:(id)=>{ showCard(id); }, renderer, setHQ, tour:()=>enter(true), enter:()=>enter(false), info:()=>({calls:renderer.info.render.calls}) };
 if(TIER.low) setHQ(false);
 renderText();
 setScene('welcome');
@@ -1749,28 +1776,18 @@ const startKey = VIEWS[HASH0] ? HASH0 : 'foyer';
 go(startKey,0.01);
 // fewer shader variants: give every plain standard material a 1x1 white colour/roughness map so they share programs
 // (~2/3 fewer programs to compile; on Windows/ANGLE each one costs 50-200 ms). Normal maps are left alone (zero-UV geometry).
-{ const W1=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1); W1.needsUpdate=true; W1.colorSpace=THREE.SRGBColorSpace;
+function unifyMaps(){ const W1=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1); W1.needsUpdate=true; W1.colorSpace=THREE.SRGBColorSpace;
   const R1=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1); R1.needsUpdate=true;
   scene.traverse(o=>{ if(!o.material) return; for(const m of [].concat(o.material)){ if(!m.isMeshStandardMaterial || m.userData.unified) continue; m.userData.unified=1;
     if(!m.map){ m.map=W1; m.needsUpdate=true; } if(!m.roughnessMap){ m.roughnessMap=R1; m.needsUpdate=true; } } }); }
-try{ await renderer.compileAsync(scene,camera); }catch(e){}
-{ bokeh.enabled=true; composer.render(.016); bokeh.enabled=false; }
-await tick(100,'load.shader');
-frame();
-$('intro').classList.add('ready');
+// compile for the buffer the scene is really drawn into: with no target bound three.js builds the direct-to-screen variants, which the composer never uses
+async function compileScene(){ const prev=renderer.getRenderTarget(); let p; try{ renderer.setRenderTarget(composer.renderTarget1); p=renderer.compileAsync(scene,camera); }catch(e){} renderer.setRenderTarget(prev); try{ await p; }catch(e){} }
 // scanned CC0 materials (Poly Haven, KTX2/Basis) replace the procedural placeholders once loaded
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function whenIdle(){ while(tween || performance.now()-lastMove<400 || sceneMoving) await sleep(150); }
-async function precompile(){ holdRender=true; try{ await renderer.compileAsync(scene,camera); }catch(e){} holdRender=false; needsRender=Math.max(needsRender,4); }
-async function loadPBR(){
-  const TL=new THREE.TextureLoader(), an=renderer.capabilities.getMaxAnisotropy();
-  const prep=(t,srgb)=>{ t.wrapS=t.wrapT=THREE.RepeatWrapping; t.colorSpace=srgb?THREE.SRGBColorSpace:THREE.NoColorSpace; t.anisotropy=an; return t; };
-  const lw=(f,srgb)=>TL.loadAsync('tex/'+f+'.webp').then(t=>prep(t,srgb)), ld=lw;
-  const big = !TIER.low && !TIER.mid && Math.max(screen.width,screen.height)*devicePixelRatio>=2400 && (navigator.deviceMemory||8)>=8;
-  const k = big ? '' : '_1k';
-  const [pa,pn,pr,wa,wn,wr,ln]=await Promise.all([lw('floor_diff'+k,1),lw('floor_nor'+k),lw('floor_rough'+k),
-    ld('walnut_veneer_albedo',1),ld('walnut_veneer_normal'),ld('walnut_veneer_roughness'),ld('rough_linen_normal')]);
-  await whenIdle();
+async function precompile(){ holdRender=true; await compileScene(); holdRender=false; needsRender=Math.max(needsRender,4); }
+async function loadPBR(early){
+  const [pa,pn,pr,wa,wn,wr,ln]=await PBR_P; if(!early) await whenIdle();
   // herringbone baked offline (src/texgen/herringbone.py) from the same layout as the procedural floor, with Poly Haven oak_veneer_01 grain (CC0)
   for(const t of [pa,pn,pr]) t.repeat.copy(TEX.floor.repeat);
   Object.assign(M.floor,{ map:pa, normalMap:pn, roughnessMap:pr, roughness:1 }); M.floor.normalScale.set(.7,.7);
@@ -1778,7 +1795,7 @@ async function loadPBR(){
   ln.repeat.copy(TEX.fabricN.repeat);
   scene.traverse(o=>{ if(!o.material) return; for(const m of [].concat(o.material)){ if(m.normalMap===TEX.fabricN){ m.normalMap=ln; m.needsUpdate=true; } } });
   for(const m of [M.floor,M.walnut,M.ebony]) m.needsUpdate=true;
-  await precompile(); envDirty=true;
+  if(!early) await precompile(); envDirty=true;
   // free the procedural placeholders that the scans replaced (GPU + canvas memory)
   const inUse=new Set(); scene.traverse(o2=>{ if(o2.material) for(const m of [].concat(o2.material)) for(const k3 of ['map','normalMap','roughnessMap']) if(m[k3]) inUse.add(m[k3]); });
   for(const k2 of ['floor','floorN','floorR','fabricN']){ const tx=TEX[k2]; if(tx && tx.isTexture && !inUse.has(tx)){ tx.dispose(); tx.image=null; } }
@@ -1786,9 +1803,9 @@ async function loadPBR(){
 const PBR_TINT={ walnut:0x9a8a80, ebony:0x4a4440 };
 // baked ambient occlusion for everything at floor level (Cycles, src/texgen/bake_floor_ao.py), projected top-down via a uv1 channel
 const AO_BOUNDS={ x0:-9, x1:10, z0:-3, z1:7.2 };
-async function loadBakedAO(){
-  const t=await new THREE.TextureLoader().loadAsync('lm/floor_ao.webp'); t.channel=1; t.colorSpace=THREE.NoColorSpace; t.anisotropy=renderer.capabilities.getMaxAnisotropy();
-  await whenIdle(); scene.updateMatrixWorld(true); const flat=new Set(), users=new Map(), bb=new THREE.Box3();
+async function loadBakedAO(early){
+  const t=await AO_P; t.channel=1; t.colorSpace=THREE.NoColorSpace; t.anisotropy=renderer.capabilities.getMaxAnisotropy();
+  if(!early) await whenIdle(); scene.updateMatrixWorld(true); const flat=new Set(), users=new Map(), bb=new THREE.Box3();
   scene.traverse(o=>{ if(!o.isMesh) return; for(const m of [].concat(o.material)){ if(!users.has(m)) users.set(m,[]); users.get(m).push(o); }
     if(o.isInstancedMesh || o.userData.noAO) return; const g=o.geometry; if(!g.boundingBox) g.computeBoundingBox(); bb.copy(g.boundingBox).applyMatrix4(o.matrixWorld);
     if(bb.max.y<.045 && bb.min.y>-.02 && bb.max.x-bb.min.x>.3 && bb.max.z-bb.min.z>.3) flat.add(o); });
@@ -1807,9 +1824,20 @@ async function loadBakedAO(){
       mm.needsUpdate=true; return mm; };
     o.material = Array.isArray(o.material) ? o.material.map(fix) : fix(o.material);
   }
-  await precompile(); envDirty=true;
+  if(!early) await precompile(); envDirty=true;
 }
-loadPBR().catch(e=>console.warn('PBR textures not loaded',e)).finally(()=>loadBakedAO().catch(e=>console.warn('baked AO not loaded',e)));
+// wait (briefly) for the scans so materials are final before the only shader compile; on a slow line the suite opens first and they swap in later
+async function floorFallback(e){ console.warn('PBR textures not loaded',e); const [a,n,r]=paintFloor(); for(const t of [a,n,r]) t.repeat.copy(TEX.floor.repeat); Object.assign(M.floor,{map:a,normalMap:n,roughnessMap:r}); M.floor.needsUpdate=true; await precompile(); envDirty=true; }
+await tick(82,'textures');
+const inTime=await Promise.race([Promise.allSettled([PBR_P,AO_P,...DAY_P]).then(()=>true), sleep(5000).then(()=>false)]);
+if(inTime){ await loadPBR(true).catch(floorFallback); await loadBakedAO(true).catch(e=>console.warn('baked AO not loaded',e)); }
+unifyMaps();
+await tick(88,'shaders');
+await compileScene();
+{ bokeh.enabled=true; composer.render(.016); bokeh.enabled=false; }
+await tick(95,'almost');
+frame();
+if(!inTime) loadPBR().catch(floorFallback).finally(()=>loadBakedAO().catch(e=>console.warn('baked AO not loaded',e)));
 /* ================= opening shots =================
    signature: corridor -> key card -> door opens -> foyer -> (cut) welcome card -> pull back as the curtains open
    welcome / arrival / plan / city / timelapse can be picked from the menu or with ?open=<name> */
@@ -1874,9 +1902,10 @@ if(OPEN_MODE!=='none') prepOpening(OPEN_MODE);
 // menu: replay any opening
 { const box2=document.createElement('div'); box2.id='mOpen'; box2.innerHTML='<div class="l" data-i="ui.opening"></div><div class="chips">'+OPENINGS.map(m=>`<button data-o="${m}" data-i="op.${m}"></button>`).join('')+'</div>';
   $('menu').appendChild(box2); box2.querySelectorAll('button').forEach(b=>b.addEventListener('click',e=>{ e.stopPropagation(); $('menu').classList.remove('open'); playOpening(b.dataset.o); })); renderText(); }
+let entered=false;
 function enter(withTour){ TRACK.start(withTour?'tour':'explore');
-  if(!$('intro') || $('intro').classList.contains('gone')){ if(withTour) startTour(); return; }
-  document.body.classList.remove('intro'); $('intro').classList.add('gone'); setTimeout(()=>$('intro').remove(),1000);
+  if(entered){ if(withTour) startTour(); return; } entered=true;
+  document.body.classList.remove('intro');
   needsRender=4;
   const idle=window.requestIdleCallback||((f)=>setTimeout(f,400)); const job=()=>{ if(paintNight(false)) idle(job); }; setTimeout(()=>idle(job),1500);
   if(withTour){ corridor.visible=false; if(sceneKey!=='welcome') window.__suite.scene('welcome'); setCam(VIEWS.foyer.p,VIEWS.foyer.t); S.curtain=ST.curtain=1; applyScene(S); startTour(); }
@@ -1917,7 +1946,11 @@ async function runBench(){ if(benching) return; benching=true;
   vis.forEach(m=>m.visible=true); POOL.rect.concat(POOL.spot,POOL.point).forEach(l=>l.visible=true); gtao.enabled=HQ; smaa.enabled=true; setPR(PR); renderer.shadowMap.needsUpdate=true; needsRender=4; benching=false;
 }
 window.__suite.bench = runBench;   // dev only: run from the console
-try{ document.fonts && Promise.all(['26px "Pretendard Variable"','22px "Cormorant Garamond"'].map(f=>document.fonts.load(f, t('ui.welcome')+CONFIG.guest+cfg(CONFIG.hotel)).catch(()=>{}))).then(()=>document.fonts.ready).then(()=>{ welcomeCardMat.map?.dispose(); welcomeCardMat.map=cardTex([t('ui.welcome'), CONFIG.guest, cfg(CONFIG.hotel)]); welcomeCardMat.needsUpdate=true; needsRender=2; }); }catch(e){}
+try{ document.fonts && Promise.all(['26px "Suite Sans"','22px "Cormorant Garamond"'].map(f=>document.fonts.load(f, t('ui.welcome')+CONFIG.guest+cfg(CONFIG.hotel)).catch(()=>{}))).then(()=>document.fonts.ready).then(()=>{ welcomeCardMat.map?.dispose(); welcomeCardMat.map=cardTex([t('ui.welcome'), CONFIG.guest, cfg(CONFIG.hotel)]); welcomeCardMat.needsUpdate=true; needsRender=2; }); }catch(e){}
 canvas.addEventListener('webglcontextlost',e=>{ e.preventDefault(); toast(LANG==='ko'?'그래픽 메모리가 부족해 화면을 다시 불러와야 합니다. 새로고침해 주세요.':'Graphics were reset by the browser. Please reload the page.',10000); });
-$('introTour').addEventListener('click',()=>enter(true));
-$('introFree').addEventListener('click',()=>enter(false));
+// hand over to the shared loading / start screen: ready once the room reflections are captured, then the opening plays when it closes
+while(envDirty||capQ) await new Promise(r=>setTimeout(r,30));
+needsRender=Math.max(needsRender,2); await new Promise(r=>requestAnimationFrame(()=>setTimeout(r,0)));
+window.__stages.push([100,Math.round(performance.now()-__t0)]);
+if(!BRAND() || BRAND().done) enter(false);
+else { addEventListener('fave:intro-done',()=>enter(false),{once:true}); BRAND().ready(); }
